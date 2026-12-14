@@ -87,6 +87,8 @@ pub struct SharedState {
     viewport_from_window: HashMap<WindowId, ViewportId>,
     focused_viewport: Option<ViewportId>,
     resized_viewport: Option<ViewportId>,
+    /// When the last event of the live resize stream arrived.
+    resized_at: Instant,
 
     /// When each viewport last handed its AccessKit tree to the platform adapter, and the focus it held, for
     /// [`hold_back_accesskit`].
@@ -600,6 +602,7 @@ impl<'app> WgpuWinitApp<'app> {
             focused_viewport: (!logical_root).then_some(ViewportId::ROOT),
             resized_viewport: None,
             accesskit_handed: HashMap::default(),
+            resized_at: Instant::now(),
             clipboard_shortcuts: self.native_options.clipboard_shortcuts,
             event_loop_proxy: self.repaint_proxy.lock().clone(),
             accesskit_activation: AccessKitActivation::default(),
@@ -852,6 +855,14 @@ impl WinitApp for WgpuWinitApp<'_> {
 
         Ok(EventResult::Wait)
     }
+}
+
+/// Whether an event that is not part of the live resize stream ends the resize state, `since` the stream's last event.
+/// AppKit sends other events in the middle of a live resize, such as `CursorEntered` when the dragged edge passes the
+/// pointer. Leaving the resize state there drops to the normal drawable count while the resize's drawables are still
+/// held, and the next `nextDrawable` waits for its 1 s timeout. So only an event after a pause in the stream ends it.
+fn ends_live_resize(since: std::time::Duration) -> bool {
+    since >= std::time::Duration::from_millis(250)
 }
 
 impl WgpuWinitRunning<'_> {
@@ -1505,7 +1516,9 @@ impl WgpuWinitRunning<'_> {
         let event_keeps_resize_active = matches!(event, winit::event::WindowEvent::Resized(_))
             || (cfg!(target_os = "macos") && matches!(event, winit::event::WindowEvent::Moved(_)));
 
-        if !event_keeps_resize_active
+        if event_keeps_resize_active {
+            shared.resized_at = Instant::now();
+        } else if ends_live_resize(shared.resized_at.elapsed())
             && let Some(id) = viewport_id
             && shared.resized_viewport == viewport_id
         {
@@ -3460,5 +3473,35 @@ mod native_fixtures {
                 }))
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod live_resize_tests {
+    use super::ends_live_resize;
+    use std::time::Duration;
+
+    /// A drag of the bottom or left edge: `CursorEntered` comes between `Resized` events. Replayed as (ms, keeps the
+    /// resize), the state ends only at the event after the pause.
+    #[test]
+    fn only_an_event_after_a_pause_ends_a_live_resize() {
+        let stream = [
+            (0, true),
+            (16, true),
+            (20, false),
+            (32, true),
+            (40, false),
+            (48, true),
+            (400, false),
+        ];
+        let (mut last, mut ended) = (0, Vec::new());
+        for (at, keeps) in stream {
+            if keeps {
+                last = at;
+            } else if ends_live_resize(Duration::from_millis(at - last)) {
+                ended.push(at);
+            }
+        }
+        assert_eq!(ended, [400]);
     }
 }
